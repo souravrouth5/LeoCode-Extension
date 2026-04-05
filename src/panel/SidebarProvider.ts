@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import * as fs from "fs";
-import { ApiClient, ThinkingMode, ChatMessage, ToolCall } from "../api/apiClient";
+import { ApiClient, ThinkingMode, ChatMessage, ToolCall, FunctionTool } from "../api/apiClient";
 import { ChatSession, newSession, sessionToRequestFields } from "../state/conversationState";
 
 export interface WrapperProfile {
@@ -18,6 +18,14 @@ interface WebviewMessage {
 }
 
 const sessionHistory = new Map<string, ChatMessage[]>();
+
+const LOCAL_TOOLS: FunctionTool[] = [
+  { type: "function", function: { name: "read_file", description: "Read a file in the workspace.", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+  { type: "function", function: { name: "create_file", description: "Create or overwrite a file.", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } } },
+  { type: "function", function: { name: "edit_file", description: "Replace exact text in a file.", parameters: { type: "object", properties: { path: { type: "string" }, old_str: { type: "string" }, new_str: { type: "string" } }, required: ["path", "old_str", "new_str"] } } },
+  { type: "function", function: { name: "list_directory", description: "List files in a directory.", parameters: { type: "object", properties: { path: { type: "string" } }, required: [] } } },
+  { type: "function", function: { name: "run_terminal_command", description: "Run a shell command in the workspace root.", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } },
+];
 
 export class SidebarProvider implements vscode.WebviewViewProvider {
   public static readonly viewId = "leocode.sidebar";
@@ -235,10 +243,14 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     const abort = new AbortController();
     this._abortControllers.set(session.id, abort);
 
-    const tools: Array<{ type: "web_dev" }> = [];
-    if (codeMode || agenticMode) { tools.push({ type: "web_dev" }); }
+    const tools: Array<{ type: "web_dev" } | FunctionTool> = [];
+    if (codeMode) { tools.push({ type: "web_dev" }); }
+    if (agenticMode) { tools.push(...LOCAL_TOOLS); }
 
-    const messages: ChatMessage[] = [{ role: "user", content }];
+    console.log("[LeoCode] _sendMessage — agenticMode:", agenticMode, "codeMode:", codeMode, "tools:", tools.map(t => t.type));
+    console.log("[LeoCode] history length:", history.length);
+
+    let messages: ChatMessage[] = [{ role: "user", content }];
     let iteration = 0;
 
     try {
@@ -247,43 +259,56 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         let fullContent = "";
         const pendingToolCalls: ToolCall[] = [];
 
-        const { chatId, responseId } = await client.completeStream(
-          {
-            model, messages, stream: true,
-            thinking_mode: agenticMode ? "Auto" : thinkingMode,
-            tools: tools.length > 0 ? tools : undefined,
-            ...sessionToRequestFields(session),
-          },
-          (event) => {
-            if (event.type === "delta" && event.delta) {
-              fullContent += event.delta;
-              this._view?.webview.postMessage({ type: "streamChunk", sessionId: session.id, delta: event.delta });
-            } else if (event.type === "tool_call" && event.toolCall) {
-              pendingToolCalls.push(event.toolCall);
-              this._view?.webview.postMessage({ type: "toolCallStart", sessionId: session.id, toolCall: event.toolCall });
-            }
-          },
-          abort.signal
-        );
-
-        if (chatId) { session.chatId = chatId; }
-        if (responseId) { session.parentId = responseId; }
+        if (agenticMode) {
+          const { chatId, responseId, content, toolCalls } = await client.completeOnce(
+            { model, messages, stream: false, thinking_mode: thinkingMode, tools: tools.length > 0 ? tools : undefined, ...sessionToRequestFields(session) },
+            (delta) => {
+              fullContent += delta;
+              this._view?.webview.postMessage({ type: "streamChunk", sessionId: session.id, delta });
+            },
+            abort.signal
+          );
+          if (chatId) { session.chatId = chatId; }
+          if (responseId) { session.parentId = responseId; }
+          fullContent = content;
+          pendingToolCalls.push(...toolCalls);
+          for (const tc of toolCalls) {
+            this._view?.webview.postMessage({ type: "toolCallStart", sessionId: session.id, toolCall: tc });
+          }
+        } else {
+          const { chatId, responseId } = await client.completeStream(
+            { model, messages, stream: true, thinking_mode: thinkingMode, tools: tools.length > 0 ? tools : undefined, ...sessionToRequestFields(session) },
+            (event) => {
+              if (event.type === "delta" && event.delta) {
+                fullContent += event.delta;
+                this._view?.webview.postMessage({ type: "streamChunk", sessionId: session.id, delta: event.delta });
+              } else if (event.type === "tool_call" && event.toolCall) {
+                pendingToolCalls.push(event.toolCall);
+                this._view?.webview.postMessage({ type: "toolCallStart", sessionId: session.id, toolCall: event.toolCall });
+              }
+            },
+            abort.signal
+          );
+          if (chatId) { session.chatId = chatId; }
+          if (responseId) { session.parentId = responseId; }
+        }
 
         if (pendingToolCalls.length === 0) {
-          if (fullContent) { history.push({ role: "assistant", content: fullContent }); }
+          console.log("[LeoCode] no tool calls, done. content length:", fullContent.length);
           this._view?.webview.postMessage({ type: "streamEnd", sessionId: session.id });
           break;
         }
 
-        history.push({ role: "assistant", content: fullContent || "" });
-        messages.length = 0;
+        // Execute tools — next iteration sends only tool results, server tracks context via chat_id/parent_id
+        const toolResults: ChatMessage[] = [];
         for (const tc of pendingToolCalls) {
+          console.log("[LeoCode] executing tool:", tc.function.name, "args:", tc.function.arguments);
           const result = await this._executeToolCall(tc);
-          const toolMsg: ChatMessage = { role: "tool", content: result, tool_call_id: tc.id, name: tc.function.name };
-          history.push(toolMsg);
-          messages.push(toolMsg);
+          console.log("[LeoCode] tool result:", result.slice(0, 200));
+          toolResults.push({ role: "tool", content: result, tool_call_id: tc.id, name: tc.function.name });
           this._view?.webview.postMessage({ type: "toolCallResult", sessionId: session.id, toolCallId: tc.id, result });
         }
+        messages = toolResults;
       }
 
       if (iteration >= 8) {
@@ -291,6 +316,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
+      console.log("[LeoCode] ERROR in _sendMessage:", message);
+      if (err instanceof Error) { console.log("[LeoCode] stack:", err.stack); }
       if (message === "Aborted") {
         this._view?.webview.postMessage({ type: "streamAborted", sessionId: session.id });
       } else {
@@ -302,7 +329,48 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   }
 
   private async _executeToolCall(tc: ToolCall): Promise<string> {
-    return JSON.stringify({ error: `No local handler for tool: ${tc.function.name}` });
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
+    let args: Record<string, string> = {};
+    try { args = JSON.parse(tc.function.arguments); } catch { /* ignore */ }
+
+    const resolvePath = (p: string) =>
+      path.isAbsolute(p) ? p : path.join(workspaceRoot, p);
+
+    try {
+      switch (tc.function.name) {
+        case "read_file": {
+          const content = fs.readFileSync(resolvePath(args.path), "utf8");
+          return JSON.stringify({ content });
+        }
+        case "create_file": {
+          const target = resolvePath(args.path);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, args.content ?? "", "utf8");
+          return JSON.stringify({ success: true, path: target });
+        }
+        case "edit_file": {
+          const target = resolvePath(args.path);
+          let src = fs.readFileSync(target, "utf8");
+          src = src.replace(args.old_str, args.new_str ?? "");
+          fs.writeFileSync(target, src, "utf8");
+          return JSON.stringify({ success: true });
+        }
+        case "list_directory": {
+          const entries = fs.readdirSync(resolvePath(args.path ?? "."), { withFileTypes: true });
+          const result = entries.map((e) => ({ name: e.name, type: e.isDirectory() ? "dir" : "file" }));
+          return JSON.stringify({ entries: result });
+        }
+        case "run_terminal_command": {
+          const { execSync } = await import("child_process");
+          const output = execSync(args.command, { cwd: workspaceRoot, encoding: "utf8", timeout: 15000 });
+          return JSON.stringify({ output });
+        }
+        default:
+          return JSON.stringify({ error: `Unknown tool: ${tc.function.name}` });
+      }
+    } catch (e) {
+      return JSON.stringify({ error: String(e) });
+    }
   }
 
   private _getHtmlForWebview(webview: vscode.Webview): string {

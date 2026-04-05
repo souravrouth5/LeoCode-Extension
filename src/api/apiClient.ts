@@ -80,6 +80,72 @@ export class ApiClient {
     return data.data.id;
   }
 
+  completeOnce(
+    req: CompletionRequest,
+    onDelta: (delta: string) => void,
+    signal?: AbortSignal
+  ): Promise<{ chatId: string; responseId: string; content: string; toolCalls: ToolCall[] }> {
+    const url = new URL(`${this.baseUrl}/chat/completions`);
+    const isHttps = url.protocol === "https:";
+    const lib = isHttps ? https : http;
+
+    return new Promise((resolve, reject) => {
+      const payload = { ...req, stream: false };
+      const body = JSON.stringify(payload);
+
+      console.log("[LeoCode] completeOnce REQUEST:", JSON.stringify(payload, null, 2));
+      console.log("[LeoCode] CURL:\ncurl -X POST '" + url.toString() + "' \\\n  -H 'Authorization: Bearer <token>' \\\n  -H 'Content-Type: application/json' \\\n  -d '" + body.replace(/'/g, "'\\''" ) + "'");
+
+      const options: http.RequestOptions = {
+        hostname: url.hostname,
+        port: url.port || (isHttps ? 443 : 80),
+        path: url.pathname,
+        method: "POST",
+        headers: { ...this.headers(), "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+      };
+
+      const request = lib.request(options, (res) => {
+        console.log("[LeoCode] completeOnce RESPONSE status:", res.statusCode);
+        let raw = "";
+        res.on("data", (chunk: Buffer) => { raw += chunk.toString(); });
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(raw) as {
+              id?: string;
+              chat_id?: string;
+              response_id?: string;
+              choices?: Array<{
+                message?: { role?: string; content?: string };
+                finish_reason?: string;
+                tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }>;
+              }>;
+            };
+            console.log("[LeoCode] completeOnce RESPONSE:", JSON.stringify(parsed, null, 2));
+            const chatId = parsed.chat_id ?? "";
+            const responseId = parsed.response_id ?? parsed.id ?? "";
+            const choice = parsed.choices?.[0];
+            const content = choice?.message?.content ?? "";
+            const toolCalls: ToolCall[] = (choice?.tool_calls ?? []).map((tc) => ({
+              id: tc.id,
+              type: "function" as const,
+              function: { name: tc.function.name, arguments: tc.function.arguments },
+            }));
+            if (content) { onDelta(content); }
+            resolve({ chatId, responseId, content, toolCalls });
+          } catch (e) {
+            reject(new Error("Failed to parse response: " + String(e) + " raw: " + raw.slice(0, 200)));
+          }
+        });
+        res.on("error", reject);
+      });
+
+      request.on("error", reject);
+      if (signal) { signal.addEventListener("abort", () => { request.destroy(); reject(new Error("Aborted")); }); }
+      request.write(body);
+      request.end();
+    });
+  }
+
   completeStream(
     req: CompletionRequest,
     onEvent: (event: StreamEvent) => void,
@@ -91,6 +157,9 @@ export class ApiClient {
 
     return new Promise((resolve, reject) => {
       const body = JSON.stringify({ ...req, stream: true });
+
+      console.log("[LeoCode] REQUEST:", JSON.stringify({ ...req, stream: true }, null, 2));
+      console.log("[LeoCode] CURL:\ncurl -X POST '" + url.toString() + "' \\\n  -H 'Authorization: Bearer <token>' \\\n  -H 'Content-Type: application/json' \\\n  -d '" + body.replace(/'/g, "'\\''" ) + "'");
 
       const options: http.RequestOptions = {
         hostname: url.hostname,
@@ -105,6 +174,8 @@ export class ApiClient {
       };
 
       const request = lib.request(options, (res) => {
+        console.log("[LeoCode] RESPONSE status:", res.statusCode, res.statusMessage);
+        console.log("[LeoCode] RESPONSE headers:", JSON.stringify(res.headers));
         let chatId = "";
         let responseId = "";
         let buffer = "";
@@ -170,10 +241,13 @@ export class ApiClient {
               }
 
               if (choice.finish_reason === "tool_calls") {
+                console.log("[LeoCode] finish_reason=tool_calls, flushing", pendingToolCalls.size, "tool calls");
                 for (const [, tc] of pendingToolCalls) { onEvent({ type: "tool_call", toolCall: tc }); }
                 pendingToolCalls.clear();
               }
-            } catch { /* partial chunk */ }
+            } catch (e) {
+              console.log("[LeoCode] chunk parse error:", e, "raw line:", line);
+            }
           }
         });
 
